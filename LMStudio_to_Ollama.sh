@@ -431,17 +431,20 @@ for model_dir in "$LMSTUDIO_MODELS_DIR"/*/; do
     [ -d "$model_dir" ] || continue
 
     dir_gguf=()
-    for f in "$model_dir"*.gguf; do
-        [ -f "$f" ] || continue
+    gguf_list=$(mktemp)
+    find "$model_dir" -type f -name "*.gguf" 2>/dev/null | sort > "$gguf_list"
+    while IFS= read -r f; do
         dir_gguf+=("$f")
-    done
+    done < "$gguf_list"
+    rm -f "$gguf_list"
     [ "${#dir_gguf[@]}" -gt 0 ] || continue
 
     adapter=""
     mmproj_files=()
-    for f in "$model_dir"*mmproj*.gguf; do
-        [ -f "$f" ] || continue
-        mmproj_files+=("$f")
+    for f in "${dir_gguf[@]}"; do
+        case "$(basename "$f")" in
+            *mmproj*) mmproj_files+=("$f") ;;
+        esac
     done
     if [ "${#mmproj_files[@]}" -gt 0 ]; then
         adapter="${mmproj_files[0]}"
@@ -481,16 +484,23 @@ echo ""
 echo "Available LM Studio Models:"
 echo ""
 
-count=1
 for ((i = 0; i < ${#model_names[@]}; i++)); do
     if [ "${model_is_vision[$i]}" -eq 1 ]; then
-        echo "[$count] ${model_names[$i]} - VISION MODEL"
+        echo "[$((i + 1))] ${model_names[$i]} - VISION MODEL"
+        for ((k = 0; k < model_counts[$i]; k++)); do
+            echo "      Main model: $(basename "${gguf_all[$((model_starts[$i] + k))]}")"
+        done
+        if [ -n "${model_adapters[$i]}" ]; then
+            echo "      Adapter: $(basename "${model_adapters[$i]}")"
+        fi
     elif [ "${model_has_variations[$i]}" -eq 1 ]; then
-        echo "[$count] ${model_names[$i]} - ${model_counts[$i]} variations"
+        echo "[$((i + 1))] ${model_names[$i]} - ${model_counts[$i]} variations:"
+        for ((k = 0; k < model_counts[$i]; k++)); do
+            echo "      - $(basename "${gguf_all[$((model_starts[$i] + k))]}")"
+        done
     else
-        echo "[$count] ${model_names[$i]} - ${model_counts[$i]} GGUF file(s)"
+        echo "[$((i + 1))] ${model_names[$i]} - ${model_counts[$i]} GGUF file(s)"
     fi
-    count=$((i + 1))
 done
 
 if [ "${#model_names[@]}" -eq 0 ]; then
