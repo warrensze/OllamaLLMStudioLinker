@@ -23,7 +23,8 @@
 # macOS port of LMStudio_to_Ollama.ps1. No administrator rights required.
 #
 # Ollama must be running, as this uses the "ollama create" command.
-# Importing MLX/safetensors models requires Ollama 0.19.0 or newer.
+# Importing MLX/safetensors models requires Ollama 0.19.0 or newer.  NOTE: This is still experimental and may not work for all models.  MLX/safetensors models are stored as-is in Ollama's blob store (no symlink replacement).
+# MLX doesn't seem to be supported by Ollama yet.
 
 set -o pipefail
 shopt -s nullglob
