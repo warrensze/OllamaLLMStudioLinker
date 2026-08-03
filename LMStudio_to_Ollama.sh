@@ -17,10 +17,13 @@
 # along with this program.  If not, see <http://www.gnu.org/licenses/>.
 #
 # LM Studio to Ollama (macOS)
-# Creates symbolic links for LM Studio models and registers them with Ollama.
+# Registers LM Studio models with Ollama and replaces Ollama GGUF blobs with
+# symbolic links to the original files to save disk space.
+# Supports both GGUF models and MLX / safetensors model directories.
 # macOS port of LMStudio_to_Ollama.ps1. No administrator rights required.
 #
 # Ollama must be running, as this uses the "ollama create" command.
+# Importing MLX/safetensors models requires Ollama 0.19.0 or newer.
 
 set -o pipefail
 shopt -s nullglob
@@ -51,9 +54,10 @@ usage() {
     cat <<'EOF'
 LM Studio to Ollama (macOS)
 
-Registers LM Studio models with Ollama and replaces Ollama blobs with
-symbolic links to the original LM Studio files to save disk space.
-Ollama must be running.
+Registers LM Studio models (GGUF or MLX/safetensors) with Ollama and
+replaces Ollama GGUF blobs with symbolic links to the original LM Studio
+files to save disk space. Ollama must be running. Importing MLX/safetensors
+models requires Ollama 0.19.0 or newer.
 
 Options:
   --dry-run, -n   Print the actions that would be taken without changing anything
@@ -113,6 +117,36 @@ ollama_model_exists() {
 
 ollama_remove_model() {
     "$OLLAMA_BIN" rm "$1" >/dev/null 2>&1
+}
+
+# Detect an MLX / safetensors model directory (config.json + *.safetensors)
+is_mlx_model_dir() {
+    local dir="$1" st
+    [ -f "$dir/config.json" ] || return 1
+    st=$(find "$dir" -maxdepth 1 -type f -name "*.safetensors" 2>/dev/null | head -n 1)
+    [ -n "$st" ]
+}
+
+# Report the numeric version of the ollama CLI (e.g. "0.30.10")
+ollama_cli_version() {
+    "$OLLAMA_BIN" --version 2>/dev/null | grep -oE '[0-9]+\.[0-9]+\.[0-9]+' | head -n 1
+}
+
+# Compare dotted versions: returns 0 if $1 >= $2
+version_at_least() {
+    local current="$1" required="$2"
+    local cm cminor cpatch rm rminor rpatch
+    [ -n "$current" ] || return 1
+    cm=${current%%.*}; rm=${required%%.*}
+    [ "$cm" -gt "$rm" ] && return 0
+    [ "$cm" -lt "$rm" ] && return 1
+    current=${current#*.}; required=${required#*.}
+    cminor=${current%%.*}; rminor=${required%%.*}
+    [ "$cminor" -gt "$rminor" ] && return 0
+    [ "$cminor" -lt "$rminor" ] && return 1
+    current=${current#*.}; required=${required#*.}
+    cpatch=${current%%.*}; rpatch=${required%%.*}
+    [ "${cpatch:-0}" -ge "${rpatch:-0}" ]
 }
 
 new_modelfile_content() {
@@ -263,58 +297,81 @@ process_model() {
     local adapter_param="$4"
     local check_existing="$5"
     local use_variation_names="$6"
+    local model_type="$7"
 
     echo ""
     echo "Processing model: $model_name"
 
-    local idx gguf_file ollama_name variation_name base
-    local is_vision_model adapter_path mmproj_files
+    local idx model_path ollama_name variation_name
+    local is_vision_model adapter_path mmproj_files gguf_dir
     local modelfile_content modelfile_path ollama_output
+    local create_rc create_cmd
 
     for ((idx = start; idx < start + count; idx++)); do
-        gguf_file="${gguf_all[$idx]}"
+        model_path="${model_files[$idx]}"
 
-        if [ "$use_variation_names" -eq 1 ] && [ "$count" -gt 1 ]; then
-            variation_name=$(basename "$gguf_file")
-            variation_name="${variation_name%.gguf}"
-            ollama_name="$model_name-$variation_name"
-        else
-            ollama_name="$model_name"
-        fi
-
-        echo "  Processing file: $(basename "$gguf_file") as Ollama model: $ollama_name"
-
-        if [ "$check_existing" -eq 1 ] && ollama_model_exists "$ollama_name"; then
-            echo "  Model already exists in Ollama: $ollama_name"
-            continue
-        fi
-
-        is_vision_model=0
-        adapter_path=""
-
-        echo "    Checking for vision model (mmproj adapter)..."
-        if [ -n "$adapter_param" ]; then
-            adapter_path="$adapter_param"
-            is_vision_model=1
-            echo "    Using provided adapter: $adapter_path"
-        else
-            local gguf_dir
-            gguf_dir=$(dirname "$gguf_file")
-            mmproj_files=()
-            for f in "$gguf_dir"/*mmproj*.gguf; do
-                [ -f "$f" ] || continue
-                mmproj_files+=("$f")
-            done
-            if [ "${#mmproj_files[@]}" -gt 0 ]; then
-                is_vision_model=1
-                adapter_path="${mmproj_files[0]}"
-                echo "    Vision model detected - found adapter: $adapter_path"
-            else
-                echo "    Not a vision model (no mmproj adapter found)"
+        if [ "$model_type" = "mlx" ]; then
+            # --- MLX / safetensors model directory ---
+            if ! version_at_least "$(ollama_cli_version)" "0.19.0"; then
+                echo "  Error: MLX/safetensors import requires Ollama 0.19.0 or newer (found $(ollama_cli_version))."
+                continue
             fi
+
+            ollama_name="$model_name"
+            echo "  Processing MLX model directory: $model_path as Ollama model: $ollama_name"
+
+            if [ "$check_existing" -eq 1 ] && ollama_model_exists "$ollama_name"; then
+                echo "  Model already exists in Ollama: $ollama_name"
+                continue
+            fi
+
+            is_vision_model=0
+            adapter_path=""
+            modelfile_content=$(new_modelfile_content "$model_path" "")
+        else
+            # --- GGUF model file ---
+            if [ "$use_variation_names" -eq 1 ] && [ "$count" -gt 1 ]; then
+                variation_name=$(basename "$model_path")
+                variation_name="${variation_name%.gguf}"
+                ollama_name="$model_name-$variation_name"
+            else
+                ollama_name="$model_name"
+            fi
+
+            echo "  Processing file: $(basename "$model_path") as Ollama model: $ollama_name"
+
+            if [ "$check_existing" -eq 1 ] && ollama_model_exists "$ollama_name"; then
+                echo "  Model already exists in Ollama: $ollama_name"
+                continue
+            fi
+
+            is_vision_model=0
+            adapter_path=""
+
+            echo "    Checking for vision model (mmproj adapter)..."
+            if [ -n "$adapter_param" ]; then
+                adapter_path="$adapter_param"
+                is_vision_model=1
+                echo "    Using provided adapter: $adapter_path"
+            else
+                gguf_dir=$(dirname "$model_path")
+                mmproj_files=()
+                for f in "$gguf_dir"/*mmproj*.gguf; do
+                    [ -f "$f" ] || continue
+                    mmproj_files+=("$f")
+                done
+                if [ "${#mmproj_files[@]}" -gt 0 ]; then
+                    is_vision_model=1
+                    adapter_path="${mmproj_files[0]}"
+                    echo "    Vision model detected - found adapter: $adapter_path"
+                else
+                    echo "    Not a vision model (no mmproj adapter found)"
+                fi
+            fi
+
+            modelfile_content=$(new_modelfile_content "$model_path" "$adapter_path")
         fi
 
-        modelfile_content=$(new_modelfile_content "$gguf_file" "$adapter_path")
         modelfile_path="$TEMP_MODELFILE_DIR/$ollama_name-Modelfile"
         printf '%s\n' "$modelfile_content" > "$modelfile_path"
 
@@ -328,45 +385,60 @@ process_model() {
         fi
 
         if [ "$DRY_RUN" -eq 1 ]; then
-            echo "[DRY RUN] Would run: $OLLAMA_BIN create $ollama_name -f $modelfile_path"
-            echo "[DRY RUN] Would replace blob for $gguf_file"
+            if [ "$model_type" = "mlx" ]; then
+                echo "[DRY RUN] Would run: $OLLAMA_BIN create --experimental $ollama_name -f $modelfile_path"
+                echo "[DRY RUN] MLX/safetensors models are stored as-is in Ollama's blob store (no symlink replacement)"
+            else
+                echo "[DRY RUN] Would run: $OLLAMA_BIN create $ollama_name -f $modelfile_path"
+                echo "[DRY RUN] Would replace blob for $model_path"
+            fi
             rm -f "$modelfile_path"
             continue
         fi
 
         echo "    Registering model with Ollama (this may take several minutes for large models)..."
-        ollama_output=$("$OLLAMA_BIN" create "$ollama_name" -f "$modelfile_path" 2>&1)
-        local create_rc=$?
+        if [ "$model_type" = "mlx" ]; then
+            create_cmd=("$OLLAMA_BIN" create --experimental "$ollama_name" -f "$modelfile_path")
+        else
+            create_cmd=("$OLLAMA_BIN" create "$ollama_name" -f "$modelfile_path")
+        fi
+        ollama_output=$("${create_cmd[@]}" 2>&1)
+        create_rc=$?
 
         rm -f "$modelfile_path"
 
         if [ "$create_rc" -eq 0 ]; then
             echo "    Successfully registered model: $ollama_name"
-            echo "    Implementing space-saving symlink replacement..."
 
-            local model_blob
-            model_blob=$(get_model_blob_from_manifest "$ollama_name")
-            if [ -n "$model_blob" ]; then
-                replace_blob_with_symlink "$model_blob" "$gguf_file"
-
-                if [ "$is_vision_model" -eq 1 ] && [ -n "$adapter_path" ]; then
-                    echo "    Vision model - handling adapter blob replacement..."
-                    local adapter_blob
-                    adapter_blob=$(get_adapter_blob_from_manifest "$ollama_name")
-                    if [ -n "$adapter_blob" ]; then
-                        replace_blob_with_symlink "$adapter_blob" "$adapter_path"
-                    else
-                        echo "    Could not find adapter blob (adapter will use duplicate file)"
-                    fi
-                fi
+            if [ "$model_type" = "mlx" ]; then
+                echo "    Skipping blob symlink replacement for MLX/safetensors models (tensors are packed during import)."
             else
-                echo "    Could not find model blob (model will use duplicate file)"
+                echo "    Implementing space-saving symlink replacement..."
+
+                local model_blob
+                model_blob=$(get_model_blob_from_manifest "$ollama_name")
+                if [ -n "$model_blob" ]; then
+                    replace_blob_with_symlink "$model_blob" "$model_path"
+
+                    if [ "$is_vision_model" -eq 1 ] && [ -n "$adapter_path" ]; then
+                        echo "    Vision model - handling adapter blob replacement..."
+                        local adapter_blob
+                        adapter_blob=$(get_adapter_blob_from_manifest "$ollama_name")
+                        if [ -n "$adapter_blob" ]; then
+                            replace_blob_with_symlink "$adapter_blob" "$adapter_path"
+                        else
+                            echo "    Could not find adapter blob (adapter will use duplicate file)"
+                        fi
+                    fi
+                else
+                    echo "    Could not find model blob (model will use duplicate file)"
+                fi
             fi
         else
             echo "    Error registering model: $ollama_output"
         fi
 
-        echo "  Successfully processed: $(basename "$gguf_file")"
+        echo "  Successfully processed: $(basename "$model_path")"
     done
 
     return 0
@@ -419,13 +491,14 @@ echo ""
 echo "Exploring LM Studio Models Directory:"
 echo ""
 
-gguf_all=()
+model_files=()
 model_names=()
 model_is_vision=()
 model_has_variations=()
 model_adapters=()
 model_starts=()
 model_counts=()
+model_types=()
 
 for model_dir in "$LMSTUDIO_MODELS_DIR"/*/; do
     [ -d "$model_dir" ] || continue
@@ -437,46 +510,58 @@ for model_dir in "$LMSTUDIO_MODELS_DIR"/*/; do
         dir_gguf+=("$f")
     done < "$gguf_list"
     rm -f "$gguf_list"
-    [ "${#dir_gguf[@]}" -gt 0 ] || continue
 
-    adapter=""
-    mmproj_files=()
-    for f in "${dir_gguf[@]}"; do
-        case "$(basename "$f")" in
-            *mmproj*) mmproj_files+=("$f") ;;
-        esac
-    done
-    if [ "${#mmproj_files[@]}" -gt 0 ]; then
-        adapter="${mmproj_files[0]}"
-    fi
-
-    model_start=${#gguf_all[@]}
-    if [ -n "$adapter" ]; then
+    model_start=${#model_files[@]}
+    if [ "${#dir_gguf[@]}" -gt 0 ]; then
+        # --- GGUF model ---
+        adapter=""
+        mmproj_files=()
         for f in "${dir_gguf[@]}"; do
             case "$(basename "$f")" in
-                *mmproj*) ;;
-                *) gguf_all+=("$f") ;;
+                *mmproj*) mmproj_files+=("$f") ;;
             esac
         done
-        model_is_vision+=("1")
-        model_has_variations+=("0")
-        model_adapters+=("$adapter")
-    else
-        for f in "${dir_gguf[@]}"; do
-            gguf_all+=("$f")
-        done
-        model_is_vision+=("0")
-        if [ "${#dir_gguf[@]}" -gt 1 ]; then
-            model_has_variations+=("1")
-        else
-            model_has_variations+=("0")
+        if [ "${#mmproj_files[@]}" -gt 0 ]; then
+            adapter="${mmproj_files[0]}"
         fi
+
+        if [ -n "$adapter" ]; then
+            for f in "${dir_gguf[@]}"; do
+                case "$(basename "$f")" in
+                    *mmproj*) ;;
+                    *) model_files+=("$f") ;;
+                esac
+            done
+            model_is_vision+=("1")
+            model_has_variations+=("0")
+            model_adapters+=("$adapter")
+        else
+            for f in "${dir_gguf[@]}"; do
+                model_files+=("$f")
+            done
+            model_is_vision+=("0")
+            if [ "${#dir_gguf[@]}" -gt 1 ]; then
+                model_has_variations+=("1")
+            else
+                model_has_variations+=("0")
+            fi
+            model_adapters+=("")
+        fi
+        model_types+=("gguf")
+    elif is_mlx_model_dir "$model_dir"; then
+        # --- MLX / safetensors model (imported as a single directory) ---
+        model_files+=("${model_dir%/}")
+        model_is_vision+=("0")
+        model_has_variations+=("0")
         model_adapters+=("")
+        model_types+=("mlx")
+    else
+        continue
     fi
 
     model_names+=("$(basename "$model_dir")")
     model_starts+=("$model_start")
-    model_counts+=($(( ${#gguf_all[@]} - model_start )))
+    model_counts+=($(( ${#model_files[@]} - model_start )))
 done
 
 # --- Display available models for selection -----------------------------------
@@ -485,10 +570,12 @@ echo "Available LM Studio Models:"
 echo ""
 
 for ((i = 0; i < ${#model_names[@]}; i++)); do
-    if [ "${model_is_vision[$i]}" -eq 1 ]; then
+    if [ "${model_types[$i]}" = "mlx" ]; then
+        echo "[$((i + 1))] ${model_names[$i]} - MLX model (safetensors)"
+    elif [ "${model_is_vision[$i]}" -eq 1 ]; then
         echo "[$((i + 1))] ${model_names[$i]} - VISION MODEL"
         for ((k = 0; k < model_counts[$i]; k++)); do
-            echo "      Main model: $(basename "${gguf_all[$((model_starts[$i] + k))]}")"
+            echo "      Main model: $(basename "${model_files[$((model_starts[$i] + k))]}")"
         done
         if [ -n "${model_adapters[$i]}" ]; then
             echo "      Adapter: $(basename "${model_adapters[$i]}")"
@@ -496,7 +583,7 @@ for ((i = 0; i < ${#model_names[@]}; i++)); do
     elif [ "${model_has_variations[$i]}" -eq 1 ]; then
         echo "[$((i + 1))] ${model_names[$i]} - ${model_counts[$i]} variations:"
         for ((k = 0; k < model_counts[$i]; k++)); do
-            echo "      - $(basename "${gguf_all[$((model_starts[$i] + k))]}")"
+            echo "      - $(basename "${model_files[$((model_starts[$i] + k))]}")"
         done
     else
         echo "[$((i + 1))] ${model_names[$i]} - ${model_counts[$i]} GGUF file(s)"
@@ -504,7 +591,8 @@ for ((i = 0; i < ${#model_names[@]}; i++)); do
 done
 
 if [ "${#model_names[@]}" -eq 0 ]; then
-    echo "No GGUF models found in LM Studio directory."
+    echo "No GGUF or MLX (safetensors) models found in: $LMSTUDIO_MODELS_DIR"
+    echo "Download models in LM Studio first, or set LMSTUDIO_MODELS_DIR at the top of the script."
     exit 1
 fi
 
@@ -521,8 +609,8 @@ fi
 
 process_all=0
 selected_model=-1
-gguf_start=0
-gguf_count=0
+file_start=0
+file_count=0
 selected_adapter=""
 
 if [ "$selection" = "0" ]; then
@@ -552,8 +640,8 @@ if [ "$process_all" -eq 1 ]; then
     done
 else
     m=$selected_model
-    gguf_start=${model_starts[$m]}
-    gguf_count=${model_counts[$m]}
+    file_start=${model_starts[$m]}
+    file_count=${model_counts[$m]}
     selected_adapter="${model_adapters[$m]}"
 
     if [ "${model_is_vision[$m]}" -eq 1 ]; then
@@ -561,20 +649,20 @@ else
     elif [ "${model_has_variations[$m]}" -eq 1 ]; then
         echo ""
         echo "This model has ${model_counts[$m]} variations:"
-        for ((i = 0; i < gguf_count; i++)); do
-            echo "  [$((i + 1))] $(basename "${gguf_all[$((gguf_start + i))]}")"
+        for ((i = 0; i < file_count; i++)); do
+            echo "  [$((i + 1))] $(basename "${model_files[$((file_start + i))]}")"
         done
         echo "  [0] Process all variations"
-        read -r -p "Select variation to process (0-$gguf_count): " var_selection
+        read -r -p "Select variation to process (0-$file_count): " var_selection
 
         if [[ "$var_selection" =~ ^[0-9]+$ ]]; then
             var_num=$((10#$var_selection))
             if [ "$var_num" -eq 0 ]; then
                 : # keep full range
-            elif [ "$var_num" -ge 1 ] && [ "$var_num" -le "$gguf_count" ]; then
-                new_start=$((gguf_start + var_num - 1))
-                gguf_start=$new_start
-                gguf_count=1
+            elif [ "$var_num" -ge 1 ] && [ "$var_num" -le "$file_count" ]; then
+                new_start=$((file_start + var_num - 1))
+                file_start=$new_start
+                file_count=1
             else
                 echo "Invalid selection. Please run the script again."
                 exit 1
@@ -589,7 +677,7 @@ else
 
     if ollama_model_exists "$model_name"; then
         echo "  Model already exists in Ollama: $model_name"
-        read -r -p "  Do you want to re-register and replace with symlink? (y/n) " overwrite
+        read -r -p "  Do you want to re-register it? (y/n) " overwrite
         if [ "$overwrite" != "y" ] && [ "$overwrite" != "Y" ]; then
             echo "  Skipping model - already registered."
             exit 0
@@ -613,12 +701,12 @@ for m in "${selected_models[@]}"; do
     model_adapter=${model_adapters[$m]}
 
     if [ "$process_all" -eq 1 ]; then
-        process_model "${model_names[$m]}" "$model_start" "$model_count" "$model_adapter" 1 "$use_variation_names"
+        process_model "${model_names[$m]}" "$model_start" "$model_count" "$model_adapter" 1 "$use_variation_names" "${model_types[$m]}"
     else
-        if [ "$gguf_count" -lt "$model_count" ]; then
+        if [ "$file_count" -lt "$model_count" ]; then
             use_variation_names=1
         fi
-        process_model "${model_names[$m]}" "$gguf_start" "$gguf_count" "$selected_adapter" 0 "$use_variation_names"
+        process_model "${model_names[$m]}" "$file_start" "$file_count" "$selected_adapter" 0 "$use_variation_names" "${model_types[$m]}"
     fi
 done
 
