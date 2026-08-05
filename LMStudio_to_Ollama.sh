@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 #
 # LM Studio to Ollama
-# Copyright (C) 2026  Warren Sze
+# Copyright (C) 2026  Sze Academy
 #
 # This program is free software: you can redistribute it and/or modify
 # it under the terms of the GNU General Public License as published by
